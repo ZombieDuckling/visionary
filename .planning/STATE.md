@@ -97,3 +97,4 @@ Resume file: None
 | ID | Date | Description | Evidence |
 |----|------|-------------|----------|
 | 261127-6mr | 2026-11-27 | Isolate SSE client write failures and release disconnected streams | [Summary](quick/261127-6mr-isolate-sse-client-write-failures-and-cl/SUMMARY.md); 19 SSE tests, 591 clean-tree unit tests, 41 API smoke tests, streaming checks passed |
+| 261204-6n0 | 2026-12-04 | Bound slow SSE client buffering with a 1 MiB pre-write threshold | [Summary](quick/261204-6n0-bound-slow-sse-client-buffering/SUMMARY.md); 24 SSE tests, 596 clean-tree unit tests, 41 API smoke tests, streaming checks and native slow-reader probe passed |

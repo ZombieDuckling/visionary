@@ -18,6 +18,7 @@ function createPair() {
   const res = new EventEmitter();
   res.destroyed = false;
   res.writableEnded = false;
+  res.writableLength = 0;
   res.writeHead = () => {};
   res.write = () => true;
   res.end = () => {
@@ -32,6 +33,18 @@ function createPair() {
 async function flush() {
   await Promise.resolve();
   await Promise.resolve();
+}
+
+// Model native pending bytes without an application-level queue in the writer.
+function createBufferedPair() {
+  const pair = createPair();
+  pair.chunks = [];
+  pair.res.write = (chunk) => {
+    pair.chunks.push(chunk);
+    pair.res.writableLength += Buffer.byteLength(chunk, 'utf8');
+    return false;
+  };
+  return pair;
 }
 
 describe('sse client write failures', { concurrency: false }, () => {
@@ -334,6 +347,106 @@ describe('sse client write failures', { concurrency: false }, () => {
     } finally {
       req.emit('close');
     }
+  });
+
+  test('an oversized frame is rejected before it enters the native buffer', () => {
+    const { req, res, chunks } = createBufferedPair();
+    try {
+      handleSSE(req, res);
+      const pending = res.writableLength;
+      broadcast('agent:output', { text: 'x'.repeat(1024 * 1024) });
+      assert.equal(res.destroyed, true);
+      assert.deepEqual(chunks, [':ok\n\n', 'retry: 3000\n\n']);
+      assert.equal(res.writableLength, pending);
+    } finally { req.emit('close'); }
+  });
+
+  test('overflow disconnects only the slow peer and prevents heartbeat or later writes', (t) => {
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    const slow = createBufferedPair();
+    const good = createPair();
+    const goodChunks = [];
+    good.res.write = (chunk) => { goodChunks.push(chunk); return true; };
+    try {
+      handleSSE(slow.req, slow.res);
+      handleSSE(good.req, good.res);
+      slow.res.writableLength = 1024 * 1024;
+      broadcast('agent:output', { text: 'same broadcast' });
+      assert.equal(slow.res.destroyed, true);
+      assert.equal(good.res.destroyed, false);
+      assert.match(goodChunks[2], /^id: \d+\nevent: agent:output\ndata: \{"text":"same broadcast"\}\n\n$/);
+      assert.equal(slow.req.listenerCount('close'), 0);
+      assert.equal(slow.res.listenerCount('close'), 0);
+      assert.doesNotThrow(() => slow.res.emit('error', new Error('late error')));
+      // Even if native state later changes, this peer must remain unregistered.
+      slow.res.destroyed = false;
+      slow.res.writableLength = 0;
+      t.mock.timers.tick(60000);
+      broadcast('agent:output', { text: 'later' });
+      assert.deepEqual(slow.chunks, [':ok\n\n', 'retry: 3000\n\n']);
+      assert.equal(goodChunks.filter((chunk) => chunk.startsWith('id:')).length, 2);
+    } finally {
+      slow.req.emit('close');
+      good.req.emit('close');
+    }
+  });
+
+  test('exactly 1 MiB is accepted despite write(false), and drainage restores headroom', (t) => {
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    const { req, res, chunks } = createBufferedPair();
+    const limit = 1024 * 1024;
+    const heartbeat = ': keepalive\n\n';
+    const bytes = Buffer.byteLength(heartbeat, 'utf8');
+    try {
+      handleSSE(req, res);
+      res.writableLength = limit - bytes;
+      t.mock.timers.tick(30000);
+      assert.equal(res.writableLength, limit);
+      assert.equal(res.destroyed, false);
+      assert.equal(chunks[2], heartbeat);
+
+      // Native socket drainage, not a lifetime byte counter, restores capacity.
+      res.writableLength -= bytes;
+      res.emit('drain');
+      t.mock.timers.tick(30000);
+      assert.equal(res.writableLength, limit);
+      assert.equal(res.destroyed, false);
+      assert.equal(chunks[3], heartbeat);
+
+      // Without further drainage the next heartbeat must fail before writing.
+      t.mock.timers.tick(30000);
+      assert.equal(res.destroyed, true);
+      t.mock.timers.tick(60000);
+      assert.equal(chunks.length, 4);
+      assert.equal(res.writableLength, limit);
+    } finally { req.emit('close'); }
+  });
+
+  test('the pending limit counts UTF-8 bytes, not JavaScript characters', () => {
+    const { req, res, chunks } = createBufferedPair();
+    const data = { text: 'é'.repeat(1024 * 512) };
+    assert.ok(JSON.stringify(data).length < 1024 * 1024);
+    assert.ok(Buffer.byteLength(JSON.stringify(data), 'utf8') > 1024 * 1024);
+    try {
+      handleSSE(req, res);
+      broadcast('agent:output', data);
+      assert.equal(res.destroyed, true);
+      assert.equal(chunks.length, 2);
+    } finally { req.emit('close'); }
+  });
+
+  test('handshake overflow uses cleanup before registering a client', (t) => {
+    t.mock.timers.enable({ apis: ['setInterval'] });
+    const { req, res, chunks } = createBufferedPair();
+    try {
+      res.writableLength = 1024 * 1024 - Buffer.byteLength(':ok\n\n', 'utf8');
+      handleSSE(req, res);
+      assert.equal(res.destroyed, true);
+      assert.deepEqual(chunks, [':ok\n\n']);
+      t.mock.timers.tick(60000);
+      broadcast('task:updated', {});
+      assert.deepEqual(chunks, [':ok\n\n']);
+    } finally { req.emit('close'); }
   });
 
   test('repeated close and a late error stay idempotent', (t) => {

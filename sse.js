@@ -2,6 +2,7 @@ const EventEmitter = require('node:events');
 
 const bus = new EventEmitter();
 const clients = new Set();
+const MAX_PENDING_BYTES = 1024 * 1024;
 let eventId = 0;
 
 /**
@@ -36,8 +37,11 @@ function handleSSE(req, res) {
     if (closed) return;
     if (res.destroyed || res.writableEnded) { cleanup(); return; }
     try {
-      // false means buffered, not failed. Preserve the existing slow-client
-      // policy; callbacks and thrown errors are the failure boundary here.
+      // Bound native buffering per peer; false still means buffered, not failed.
+      if (res.writableLength + Buffer.byteLength(message, 'utf8') > MAX_PENDING_BYTES) {
+        fail();
+        return;
+      }
       res.write(message, 'utf8', (err) => { if (err) fail(); });
     } catch { fail(); }
   }
@@ -66,6 +70,8 @@ function handleSSE(req, res) {
 /**
  * Broadcast an SSE event to all connected clients.
  * Dead connections are automatically cleaned up on write failure.
+ * Slow peers are disconnected before exceeding the pending-byte limit. No replay:
+ * missed transient events require normal refresh/history after reconnecting.
  */
 function broadcast(eventType, data) {
   eventId++;
